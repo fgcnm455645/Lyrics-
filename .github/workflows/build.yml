@@ -1,0 +1,73 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip newest project zip
+        run: |
+          ZIP=$(ls *.zip 2>/dev/null | sort -V | tail -1)
+          if [ -n "$ZIP" ]; then
+            echo "Using $ZIP"
+            unzip -q -o "$ZIP" -d project_unzipped
+            ROOT=project_unzipped
+          else
+            ROOT=.
+          fi
+          SETTINGS=$(find "$ROOT" -name settings.gradle.kts -not -path "./.git/*" | head -1)
+          if [ -z "$SETTINGS" ]; then echo "settings.gradle.kts not found"; exit 1; fi
+          echo "PROJ_DIR=$(dirname "$SETTINGS")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Permanent signing key (created once, then reused)
+        run: |
+          if [ ! -f signing.keystore ]; then
+            keytool -genkeypair -keystore signing.keystore -storetype PKCS12 \
+              -storepass android -keypass android -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=App"
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add -f signing.keystore
+            git commit -m "Add signing key"
+            git push
+          fi
+          mkdir -p "$HOME/.android"
+          cp signing.keystore "$HOME/.android/debug.keystore"
+          echo "ANDROID_USER_HOME=$HOME/.android" >> "$GITHUB_ENV"
+
+      - name: Raise version code
+        run: |
+          sed -i -E "s/versionCode = [0-9]+/versionCode = $((1000 + GITHUB_RUN_NUMBER))/" "$PROJ_DIR/app/build.gradle.kts"
+
+      - name: Install Android platform
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" --install "platforms;android-37" "build-tools;37.0.0" || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.7.1
+
+      - name: Build APK
+        working-directory: ${{ env.PROJ_DIR }}
+        run: gradle :app:assembleRelease --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-apk
+          path: "**/app/build/outputs/apk/release/*.apk"
